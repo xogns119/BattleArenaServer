@@ -104,3 +104,14 @@ InitTestScene*.unity*
 
 # Auto-generated cache in Assets folder
 /[Aa]ssets/[Ss]ceneDependencyCache*
+
+# ── .NET 솔루션 (게임 서버 프로그래밍 기말 프로젝트) ──
+!*.sln
+!*.csproj
+bin/
+obj/
+.vs/
+/Build/
+
+# ★ DB 비밀번호가 들어 있는 파일 — 압축 파일에만 넣고 GitHub 에는 올리지 않음
+dbsettings.json
