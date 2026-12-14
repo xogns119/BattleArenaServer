@@ -2,7 +2,7 @@
 
 **게임 서버 프로그래밍 기말 프로젝트** · 22220690 이태훈
 
-- GitHub : https://github.com/xogns119/co-op-maze-escape
+- GitHub : https://github.com/xogns119/BattleArenaServer
 - 기반 소스 : 실습 **배틀아레나(BattleArena)** — 6주차 서버 권위·틱 루프·TestClient + 8~10주차 MySQL·Redis·MongoDB 구조
 
 두 명이 방 코드로 한 방에 모여, 서로 다른 출발점에서 미로를 헤쳐 나가는 2인 협동 게임입니다.
