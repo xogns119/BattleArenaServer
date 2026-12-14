@@ -41,6 +41,22 @@ Claude (Anthropic)
   - `dbsettings.json` 형식(`ConnectionString` · `Redis` · `Mongo`), 서버 전용 DB 계정(`sql/schema.sql`), 서버 콘솔 명령(`rank` · `rankdb` · `rebuild` · `log` · `replay`), 패키지 버전을 수업과 같게 맞춤
   - AI 가 다시 테스트 : 3스테이지 클리어 저장, 검산 쿼리 diff 0, Redis 끄기 → MySQL 랭킹 → 다시 켜면 Redis 다시 채움
 
+### [3] 솔루션 이름 바꾸기
+
+- 프롬프트 :
+  > 제목이 CoopMazeEscape 아니야 BattleArenaServer로 수정해줘
+
+- 결과를 어떻게 썼나 : 그대로 사용
+  - 솔루션 `BattleArenaServer.sln`, 서버 프로젝트·폴더 `BattleArenaServer` (실습 서버 폴더를 그 자리에서 고친 기록이 남도록), 압축 파일 이름 변경
+
+### [4] 제출 조건 확인
+
+- 프롬프트 :
+  > 너가 준 폴더만 제출하면 제출조건 충족이야?
+
+- 결과를 어떻게 썼나 : 그대로 사용
+  - 공지의 제출 조건과 비교해 확인, GitHub main 에 새로 올라온 README 수정 위로 커밋을 다시 올림, 이 파일에 프롬프트 [3] · [4] 추가
+
 ## 3. 내가 고친 부분
 
 - (직접 고친 부분이 있으면 여기에 적기)
