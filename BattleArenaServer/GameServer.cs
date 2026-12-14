@@ -1,209 +1,359 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
+using MazeShared;
 
 namespace BattleArenaServer
 {
-    /// <summary>
-    /// 배틀아레나 게임 서버
-    ///
-    /// ═══════════════════════════════════════════════
-    /// [3주차 — TICKET-002]
-    /// "클라팀이 접속 테스트를 원합니다"
-    ///
-    /// 오늘 하는 것:
-    ///   - 서버 열기 (포트 7777)
-    ///   - 클라이언트 접속 받기
-    ///   - 로그인 처리 (닉네임 받고 환영 메시지 보내기)
-    ///   - 입장/퇴장 알림 브로드캐스트
-    ///
-    /// 다음 주에 할 것:
-    ///   - 100명 동시 접속 처리 (async 개선)
-    /// ═══════════════════════════════════════════════
-    /// </summary>
     public class GameServer
     {
         public static GameServer Instance { get; private set; } = null!;
 
-        private const int PORT = 7777;
+        private const string ROOM_CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+        private const int ROOM_CODE_LENGTH = 6;
 
         private Socket? _listenSocket;
-        private int _nextPlayerId = 0;
+        private int _nextPlayerId;
+        private readonly System.Diagnostics.Stopwatch _uptime = new System.Diagnostics.Stopwatch();
+        private readonly Random _rng = new Random();
 
-        private GameLoop? _gameLoop;
-        private readonly System.Diagnostics.Stopwatch _uptime = new();
+        private readonly ConcurrentDictionary<int, ClientSession> _sessions = new ConcurrentDictionary<int, ClientSession>();
+        private readonly ConcurrentDictionary<string, int> _onlineNicknames = new ConcurrentDictionary<string, int>();
+        private readonly ConcurrentDictionary<string, Room> _rooms = new ConcurrentDictionary<string, Room>();
 
-        // 접속 중인 클라이언트 목록
-        // ConcurrentDictionary : 여러 쓰레드가 동시에 접근해도 안전한 사전
-        private readonly ConcurrentDictionary<int, ClientSession> _sessions = new();
+        private readonly ConcurrentDictionary<int, int> _accounts = new ConcurrentDictionary<int, int>();
+        private readonly ConcurrentDictionary<string, byte> _guestNicknames = new ConcurrentDictionary<string, byte>();
+
+        public GameLoop  Loop  { get; private set; } = null!;
+        public SaveQueue Saves { get; } = new SaveQueue();
 
         public GameServer()
         {
             Instance = this;
         }
 
-        // ═══════════════════════════════════════
-        // 서버 시작
-        // ═══════════════════════════════════════
         public async Task StartAsync()
         {
             PrintBanner();
             _uptime.Start();
 
-            // ── 1단계 : 소켓 만들기 ──
-            _listenSocket = new Socket(
-                AddressFamily.InterNetwork,  // IPv4
-                SocketType.Stream,           // TCP는 Stream
-                ProtocolType.Tcp);
+            await Db.CheckAsync();
+            _ = Saves.RunAsync();
 
-            // ── 2단계 : 주소에 묶기 (Bind) ──
-            // 0.0.0.0 = 이 컴퓨터의 모든 네트워크로 들어오는 연결을 받겠다
-            IPEndPoint endPoint = new IPEndPoint(IPAddress.Any, PORT);
-            _listenSocket.Bind(endPoint);
+            if (await RedisCache.ConnectAsync())
+                await RankingCache.EnsureFilledAsync("서버 시작");
+            RedisCache.Reconnected += () => _ = RankingCache.EnsureFilledAsync("재연결");
 
-            // ── 3단계 : 대기 시작 (Listen) ──
-            // 100 = 동시에 대기시킬 수 있는 접속 요청 수
+            if (await MongoStore.ConnectAsync())
+                Console.WriteLine($"[Mongo] 판 로그 {await MatchLogRepository.CountAsync()}개");
+
+            Console.WriteLine();
+
+            _listenSocket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            _listenSocket.Bind(new IPEndPoint(IPAddress.Any, NetConfig.TCP_PORT));
             _listenSocket.Listen(100);
+            Console.WriteLine($"[TCP] 포트 {NetConfig.TCP_PORT}번에서 접속을 기다립니다...");
 
-            Console.WriteLine($"[TCP] 포트 {PORT}번에서 접속을 기다립니다...");
-
-            // ── 5주차 추가 : UDP 서버도 같이 켭니다 ──
-            //
-            //   TCP 포트 7777 — 로그인, 채팅 (반드시 도착해야 함)
-            //   UDP 포트 7778 — 위치        (최신 값만 중요)
-            //
-            //   await를 붙이지 않습니다.
-            //   붙이면 UDP 루프에서 안 빠져나와서
-            //   아래 Accept로 못 갑니다.
-            // ── 6주차 : UDP 입출력과 게임 루프를 따로 띄웁니다 ──
-            //
-            //   UdpServer  받아서 큐에 넣기만
-            //   GameLoop   큐를 꺼내 판정하고 뿌리기
-            //
-            //   받는 쪽과 판정하는 쪽을 떼어놓는 것이
-            //   오늘 배우는 구조입니다.
             var udpServer = new UdpServer();
-            _ = udpServer.StartAsync();
+            await udpServer.StartAsync();
 
-            _gameLoop = new GameLoop(udpServer);
-            _ = _gameLoop.RunAsync();
+            Loop = new GameLoop(udpServer);
+            _ = Loop.RunAsync();
 
             _ = StatsLoopAsync();
+            _ = ConsoleCommandLoopAsync();
 
-            // ── 4단계 : 접속 받기 (Accept) 무한 반복 ──
             while (true)
             {
-                // 클라이언트가 접속할 때까지 여기서 대기
                 Socket clientSocket = await _listenSocket.AcceptAsync();
+                clientSocket.NoDelay = true;
 
-                // 플레이어 ID 발급
                 int playerId = Interlocked.Increment(ref _nextPlayerId);
-
-                // 세션 만들고 목록에 추가
-                ClientSession session = new ClientSession(clientSocket, playerId);
+                var session = new ClientSession(clientSocket, playerId);
                 _sessions.TryAdd(playerId, session);
 
                 Console.WriteLine($"[현재 접속자] {_sessions.Count}명");
-
-                // 이 클라이언트 전용 처리를 시작 (기다리지 않고 바로 다음 접속 받으러 감)
                 _ = session.RunAsync();
             }
         }
 
-        // ═══════════════════════════════════════
-        // 상태 출력 — 2초마다
-        //
-        //   거부   검증에 걸린 입력 (위조 · 과도한 거리 · 지난 번호)
-        //   폐기   줄이 꽉 차서 버린 입력          ← 오늘의 새 지표
-        //
-        //   정상 클라이언트만 붙어 있으면 폐기는 0에 가깝습니다.
-        //   속도핵(예제 G 6번)을 돌리면 폐기 숫자가 수십씩 오릅니다.
-        //   "보내긴 보냈지만 서버가 안 써줬다" 는 뜻입니다.
-        // ═══════════════════════════════════════
         private async Task StatsLoopAsync()
         {
             while (true)
             {
-                await Task.Delay(2000);
-                if (_gameLoop == null) continue;
+                await Task.Delay(5000);
+                if (Loop == null) continue;
 
                 Console.WriteLine(
                     $"[통계] t={_uptime.Elapsed.TotalSeconds,5:F0}s | " +
-                    $"접속 {_sessions.Count,3} | " +
-                    $"틱 {_gameLoop.Tick,6} | " +
-                    $"입력 {_gameLoop.InputCount,7} | " +
-                    $"거부 {_gameLoop.RejectCount,6} | " +
-                    $"폐기 {_gameLoop.DropCount,6} | " +
-                    $"아이템 {_gameLoop.ItemCount,2}");
+                    $"접속 {_sessions.Count,3} | 방 {_rooms.Count,2} | " +
+                    $"틱 {Loop.Tick,6} | 입력 {Loop.InputCount,6} | " +
+                    $"거부 {Loop.RejectCount,4} | 폐기 {Loop.DropCount,4} | " +
+                    $"저장 {Saves.Saved} 실패 {Saves.Failed} 대기 {Saves.Pending}");
             }
         }
 
-        // ═══════════════════════════════════════
-        // 세션 관리
-        // ═══════════════════════════════════════
+        private async Task ConsoleCommandLoopAsync()
+        {
+            await Task.Yield();
+
+            while (true)
+            {
+                string? line = await Task.Run(() => Console.ReadLine());
+                if (line == null) return;
+
+                string trimmed = line.Trim();
+                if (trimmed.StartsWith("log "))
+                {
+                    await PrintRecentLogsAsync(trimmed.Substring(4).Trim());
+                    continue;
+                }
+                if (trimmed.StartsWith("replay "))
+                {
+                    if (long.TryParse(trimmed.Substring(7).Trim(), out long id)) await PrintReplayAsync(id);
+                    else Console.WriteLine("  사용법 : replay 판번호   (예 : replay 7)");
+                    continue;
+                }
+
+                switch (trimmed.ToLower())
+                {
+                    case "rank":    await PrintRankingAsync();       break;
+                    case "rankdb":  await PrintRankingFromDbAsync(); break;
+                    case "rebuild": await RebuildRankingAsync();     break;
+
+                    case "who":
+                        foreach (var s in GetSessions())
+                            Console.WriteLine($"  접속번호 {s.PlayerId,3} · DB id {s.DbPlayerId,4} · {s.Nickname} · 방 {s.Room?.Code ?? "-"}");
+                        break;
+
+                    case "rooms":
+                        foreach (var r in _rooms.Values)
+                            Console.WriteLine($"  방 {r.Code} · {r.State} · {r.Describe()}");
+                        if (_rooms.IsEmpty) Console.WriteLine("  열린 방이 없습니다.");
+                        break;
+
+                    case "":
+                        break;
+
+                    default:
+                        Console.WriteLine("  명령 : rank (Redis 랭킹) · rankdb (MySQL 랭킹) · rebuild (Redis 다시 채우기) · who (접속자) · rooms (방 목록)");
+                        Console.WriteLine("         log 닉네임 (최근 판 5개 · MongoDB) · replay 판번호 (판 다시 보기 · MongoDB)");
+                        break;
+                }
+            }
+        }
+
+        private static async Task PrintRecentLogsAsync(string nickname)
+        {
+            if (!MongoStore.IsAvailable) { Console.WriteLine("  MongoDB 가 연결되어 있지 않습니다."); return; }
+            try
+            {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                var logs = await MatchLogRepository.RecentByNicknameAsync(nickname, 5);
+                Console.WriteLine($"  ── {nickname} 의 최근 판 {logs.Count}개 (MongoDB · {sw.Elapsed.TotalMilliseconds:0.0}ms) ──");
+                foreach (var log in logs)
+                {
+                    var me = log.Players.Find(p => p.Nickname == nickname);
+                    if (me == null) continue;
+                    string result = log.Cleared ? "탈출 성공" : $"{log.StageReached}스테이지 종료";
+                    Console.WriteLine($"  판번호 {log.MatchId,4} · 방 {log.RoomCode} · {log.EndedAt.ToLocalTime():MM-dd HH:mm} · {result} · " +
+                                      $"{me.Score,3}점 · 코인 {me.Coins} · 사망 {me.Deaths} · 사건 {log.Events.Count}개");
+                }
+                if (logs.Count == 0) Console.WriteLine("  판 기록이 없습니다.");
+            }
+            catch (Exception ex) { Console.WriteLine($"  읽지 못했습니다 : {ex.GetType().Name}"); }
+        }
+
+        private static async Task PrintReplayAsync(long matchId)
+        {
+            if (!MongoStore.IsAvailable) { Console.WriteLine("  MongoDB 가 연결되어 있지 않습니다."); return; }
+            try
+            {
+                MatchLog? log = await MatchLogRepository.FindByMatchIdAsync(matchId);
+                if (log == null) { Console.WriteLine($"  판번호 {matchId} 의 로그가 없습니다."); return; }
+
+                Console.WriteLine($"  ── 판번호 {log.MatchId} (방 {log.RoomCode}) · {log.StartedAt.ToLocalTime():HH:mm:ss} ~ {log.EndedAt.ToLocalTime():HH:mm:ss} ──");
+                foreach (var e in log.Events)
+                    Console.WriteLine($"  {e.T,6:0.0}s  [{e.Stage}] {DescribeEvent(e)}");
+                Console.WriteLine("  결과 : " + string.Join(" · ", log.Players.ConvertAll(p => $"{p.Nickname} {p.Score}점 (코인 {p.Coins} · 사망 {p.Deaths})")));
+            }
+            catch (Exception ex) { Console.WriteLine($"  읽지 못했습니다 : {ex.GetType().Name}"); }
+        }
+
+        private static string DescribeEvent(LogEvent e) => e.Type switch
+        {
+            "stage_start" => "스테이지 시작",
+            "coin"        => $"{e.Who} 코인 획득 ({e.X},{e.Y})",
+            "death"       => $"{e.Who} 사망 ({e.X},{e.Y}) → 스테이지 처음부터",
+            "door_open"   => "문 열림",
+            "door_close"  => "문 닫힘",
+            "stage_clear" => "★ 스테이지 클리어",
+            "leave"       => $"{e.Who} 나감",
+            _             => $"{e.Type} {e.Who}",
+        };
+
+        private static async Task PrintRankingAsync()
+        {
+            if (!RedisCache.IsAvailable)
+            {
+                Console.WriteLine("  Redis 가 연결되어 있지 않아 MySQL 에서 읽습니다.");
+                await PrintRankingFromDbAsync();
+                return;
+            }
+
+            try
+            {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                var top = await RankingCache.TopAsync(10);
+                long total = await RankingCache.CountAsync();
+                sw.Stop();
+
+                Console.WriteLine($"  ── 랭킹 TOP 10 (Redis · {total}명 중 · {sw.Elapsed.TotalMilliseconds:0.0}ms) ──");
+                foreach (var e in top)
+                    Console.WriteLine($"  {e.Rank,2}위  {TextUtil.PadVisual(e.Nickname, 12)}{e.Score,4}점");
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"  Redis 에서 읽지 못했습니다 : {ex.Message}");
+            }
+        }
+
+        private static async Task RebuildRankingAsync()
+        {
+            if (!RedisCache.IsAvailable || !Db.IsAvailable)
+            {
+                Console.WriteLine("  Redis 와 MySQL 이 둘 다 연결되어 있어야 합니다.");
+                return;
+            }
+            try
+            {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                int n = await RankingCache.RebuildAsync();
+                Console.WriteLine($"  [랭킹] MySQL 에서 {n}명을 다시 채웠습니다 ({sw.ElapsedMilliseconds}ms)");
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"  다시 채우지 못했습니다 : {ex.Message}");
+            }
+        }
+
+        private static async Task PrintRankingFromDbAsync()
+        {
+            if (!Db.IsAvailable)
+            {
+                Console.WriteLine("  DB 없이 실행 중이라 랭킹이 없습니다.");
+                return;
+            }
+
+            try
+            {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                var top = await RankingRepository.TopAsync(10);
+                sw.Stop();
+
+                Console.WriteLine($"  ── 랭킹 TOP 10 (MySQL · {sw.Elapsed.TotalMilliseconds:0.0}ms) ──");
+                for (int i = 0; i < top.Count; i++)
+                    Console.WriteLine($"  {i + 1,2}위  {TextUtil.PadVisual(top[i].Nickname, 12)}{top[i].BestScore,4}점  ({top[i].GamesPlayed}판)");
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"  랭킹을 읽지 못했습니다 : {ex.Message}");
+            }
+        }
+
         public void RemoveSession(int playerId)
         {
             _sessions.TryRemove(playerId, out _);
             Console.WriteLine($"[현재 접속자] {_sessions.Count}명");
         }
 
-        // ═══════════════════════════════════════
-        // [5주차 추가] UDP 서버가 쓰는 조회 함수
-        // ═══════════════════════════════════════
-
-        /// <summary>플레이어 ID로 세션 찾기</summary>
         public ClientSession? FindSession(int playerId)
         {
             _sessions.TryGetValue(playerId, out ClientSession? session);
             return session;
         }
 
-        /// <summary>현재 접속 중인 세션 전체</summary>
-        public System.Collections.Generic.List<ClientSession> GetSessions()
+        public bool TryClaimNickname(string nickname, int playerId)
         {
-            return new System.Collections.Generic.List<ClientSession>(_sessions.Values);
+            return _onlineNicknames.TryAdd(nickname, playerId);
         }
 
-        // ═══════════════════════════════════════
-        // 브로드캐스트 — 모든 접속자에게 전송
-        // ═══════════════════════════════════════
-        public void Broadcast(object packet, int exceptPlayerId = -1)
+        public bool TryClaimAccount(int dbPlayerId, int playerId) => _accounts.TryAdd(dbPlayerId, playerId);
+
+        public void ReleaseAccount(int dbPlayerId, int playerId)
+            => _accounts.TryRemove(new KeyValuePair<int, int>(dbPlayerId, playerId));
+
+        public ClientSession? FindSessionByDbId(int dbPlayerId)
+            => _accounts.TryGetValue(dbPlayerId, out int playerId) ? FindSession(playerId) : null;
+
+        public bool RegisterGuest(string nickname) => _guestNicknames.TryAdd(nickname, 0);
+
+        public bool GuestExists(string nickname) => _guestNicknames.ContainsKey(nickname);
+
+        public List<ClientSession> GetSessions() => new List<ClientSession>(_sessions.Values);
+
+        public void ReleaseNickname(string nickname, int playerId)
         {
-            foreach (var pair in _sessions)
+            if (_onlineNicknames.TryGetValue(nickname, out int owner) && owner == playerId)
+                _onlineNicknames.TryRemove(nickname, out _);
+        }
+
+        public IEnumerable<Room> Rooms => _rooms.Values;
+
+        public Room CreateRoom(ClientSession host)
+        {
+            string code;
+            do
             {
-                if (pair.Key == exceptPlayerId) continue;
-                _ = pair.Value.SendAsync(packet);
+                var chars = new char[ROOM_CODE_LENGTH];
+                for (int i = 0; i < chars.Length; i++)
+                    chars[i] = ROOM_CODE_CHARS[_rng.Next(ROOM_CODE_CHARS.Length)];
+                code = new string(chars);
             }
+            while (_rooms.ContainsKey(code));
+
+            var room = new Room(code, Loop);
+            _rooms[code] = room;
+            Console.WriteLine($"[방] {code} 생성 (방장 {host.Nickname})");
+            room.Join(host);
+            return room;
         }
 
-        // ═══════════════════════════════════════
-        // 시작 화면
-        // ═══════════════════════════════════════
+        public Room? FindRoom(string code)
+        {
+            _rooms.TryGetValue(code.Trim().ToUpperInvariant(), out Room? room);
+            return room;
+        }
+
+        public void RemoveRoom(Room room)
+        {
+            if (_rooms.TryRemove(room.Code, out _))
+                Console.WriteLine($"[방] {room.Code} 닫힘");
+        }
+
         private void PrintBanner()
         {
             Console.OutputEncoding = System.Text.Encoding.UTF8;
-
             Console.ForegroundColor = ConsoleColor.Cyan;
-            Console.WriteLine("╔════════════════════════════════════╗");
-            Console.WriteLine("║      배틀아레나 게임 서버            ║");
-            Console.WriteLine("║      동양게임즈 서버개발팀           ║");
-            Console.WriteLine("╠════════════════════════════════════╣");
-            Console.WriteLine("║  TICKET-021  서버가 심판이 된다      ║");
-            Console.WriteLine("║  TCP 7777 (로그인) + UDP 7778 (조작) ║");
-            Console.WriteLine("╚════════════════════════════════════╝");
+            Console.WriteLine("╔══════════════════════════════════════╗");
+            Console.WriteLine("║   2인 협동 미로탈출 게임 서버          ║");
+            Console.WriteLine("║   (배틀아레나 6~10주차 소스 기반)     ║");
+            Console.WriteLine("╠══════════════════════════════════════╣");
+            Console.WriteLine("║  TCP 7777 (로그인·방·이벤트)           ║");
+            Console.WriteLine("║  UDP 7778 (조작·상태)                  ║");
+            Console.WriteLine("╚══════════════════════════════════════╝");
             Console.ResetColor();
             Console.WriteLine();
         }
 
-        // ═══════════════════════════════════════
-        // 진입점
-        // ═══════════════════════════════════════
         public static async Task Main()
         {
-            GameServer server = new GameServer();
+            var server = new GameServer();
 
             try
             {
@@ -212,8 +362,11 @@ namespace BattleArenaServer
             catch (Exception ex)
             {
                 Console.WriteLine($"[서버 에러] {ex.Message}");
-                Console.WriteLine("아무 키나 누르면 종료합니다.");
-                Console.ReadKey();
+                if (!Console.IsInputRedirected)
+                {
+                    Console.WriteLine("아무 키나 누르면 종료합니다.");
+                    Console.ReadKey();
+                }
             }
         }
     }

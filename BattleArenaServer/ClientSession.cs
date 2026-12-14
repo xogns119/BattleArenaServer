@@ -1,89 +1,52 @@
 using System;
+using System.Collections.Generic;
+using System.Net;
 using System.Net.Sockets;
+using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
+using MazeShared;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 
 namespace BattleArenaServer
 {
-    /// <summary>
-    /// 클라이언트 한 명과의 연결을 담당
-    ///
-    /// 클라이언트가 접속할 때마다 이 객체가 하나씩 만들어집니다.
-    /// 100명이 접속하면 ClientSession 객체도 100개가 됩니다.
-    /// </summary>
     public class ClientSession
     {
-        public int    PlayerId { get; private set; }
+        private static readonly Regex NicknameRule = new Regex("^[가-힣A-Za-z0-9_]{2,10}$");
+
+        public int    PlayerId { get; }
+        public int    DbPlayerId { get; private set; }
         public string Nickname { get; private set; } = "Unknown";
+        public bool   LoggedIn { get; private set; }
+        public int    Token    { get; private set; }
+        public IPAddress? RemoteAddress { get; }
 
-        // ── 5주차 추가 : 위치 정보 ──
-        public int X { get; set; }
-        public int Y { get; set; }
-
-        /// <summary>
-        /// 이 플레이어의 UDP 주소
-        ///
-        /// TCP 소켓과 UDP 주소는 별개입니다.
-        /// 클라이언트가 UDP로 첫 MOVE 패킷을 보내면 그때 채워집니다.
-        /// </summary>
-        public System.Net.EndPoint? UdpEndPoint { get; set; }
-
-        /// <summary>
-        /// 마지막으로 받은 시퀀스 번호
-        ///
-        /// UDP는 순서를 보장하지 않아서
-        /// 이것보다 작은 번호가 오면 오래된 패킷이므로 버립니다.
-        /// </summary>
-        public int LastSeq { get; set; }
-
-        /// <summary>
-        /// 마지막으로 "실제로 반영한" 시퀀스 번호 (6주차 추가)
-        ///
-        /// LastSeq 와 헷갈리기 쉬운데 역할이 다릅니다.
-        ///
-        ///   LastSeq   받아본 중 가장 큰 번호   — 중복·역순 패킷을 걸러내는 용도
-        ///   AckSeq    걸음에 써먹은 번호       — 클라이언트에게 돌려주는 영수증
-        ///
-        /// 입력은 줄에 쌓여 있다가 틱마다 하나씩 쓰이므로
-        /// 보통 AckSeq 가 LastSeq 보다 몇 개 뒤처져 있습니다.
-        ///
-        /// 이 값을 STATE 로 보내주면 클라이언트가
-        /// "서버는 내 152번까지 처리했다" 를 알고
-        /// 그 이후 입력만 다시 적용해 자기 예측을 맞춥니다.
-        /// </summary>
-        public int AckSeq { get; set; }
-
-        /// <summary>
-        /// 다음 걸음이 가능해지는 틱 (6주차 추가)
-        ///
-        /// 걸음을 옮길 때마다 "지금 틱 + STEP_TICKS" 로 밀어둡니다.
-        /// 그 틱이 되기 전에는 입력이 쌓여 있어도 움직이지 않습니다.
-        ///
-        /// 이 한 줄이 속도핵을 막습니다.
-        /// 클라이언트가 초당 300번 보내도 걸음 수는 서버가 셉니다.
-        /// </summary>
+        public EndPoint? UdpEndPoint { get; set; }
+        public int  LastSeq      { get; set; }
+        public int  AckSeq       { get; set; }
         public long NextStepTick { get; set; }
 
-        /// <summary>
-        /// 모은 아이템 개수 (6주차 추가)
-        ///
-        /// 이 값도 서버만 바꿉니다.
-        /// 클라이언트는 결과를 받아서 보여주기만 합니다.
-        /// </summary>
-        public int Score { get; set; }
+        public Room? Room       { get; set; }
+        public int   X          { get; set; }
+        public int   Y          { get; set; }
+        public int   StageCoins { get; set; }
+        public int   TotalCoins { get; set; }
+        public int   Deaths     { get; set; }
+
+        public int Points => (TotalCoins + StageCoins) * Room.COIN_POINTS;
 
         private readonly Socket _socket;
-        private bool _isConnected = true;
+        private readonly SemaphoreSlim _sendLock = new SemaphoreSlim(1, 1);
+        private volatile bool _isConnected = true;
 
         public ClientSession(Socket socket, int playerId)
         {
-            _socket   = socket;
-            PlayerId  = playerId;
+            _socket  = socket;
+            PlayerId = playerId;
+            RemoteAddress = (socket.RemoteEndPoint as IPEndPoint)?.Address;
         }
 
-        // ═══════════════════════════════════════
-        // 수신 루프 — 클라이언트가 보낸 패킷을 계속 받음
-        // ═══════════════════════════════════════
         public async Task RunAsync()
         {
             Console.WriteLine($"[접속] ID:{PlayerId}  {_socket.RemoteEndPoint}");
@@ -92,15 +55,9 @@ namespace BattleArenaServer
             {
                 while (_isConnected)
                 {
-                    // 패킷 하나 받기
                     string? json = await PacketHelper.ReceiveAsync(_socket);
-
-                    // null이면 연결이 끊긴 것
                     if (json == null) break;
 
-                    Console.WriteLine($"[수신] ID:{PlayerId}  {json}");
-
-                    // 패킷 처리
                     await HandlePacketAsync(json);
                 }
             }
@@ -114,66 +71,325 @@ namespace BattleArenaServer
             }
         }
 
-        // ═══════════════════════════════════════
-        // 패킷 처리
-        // ═══════════════════════════════════════
         private async Task HandlePacketAsync(string json)
         {
-            // JSON에서 Type만 먼저 꺼내기
-            dynamic? packet = JsonConvert.DeserializeObject(json);
-            if (packet == null) return;
-
-            int type = (int)packet.Type;
-
-            switch (type)
+            JObject packet;
+            int type;
+            try
             {
-                case PacketType.LOGIN:
-                    await HandleLoginAsync(json);
-                    break;
+                packet = JObject.Parse(json);
+                JToken? typeToken = packet["Type"];
+                if (typeToken == null || typeToken.Type != JTokenType.Integer)
+                {
+                    Console.WriteLine($"[경고] ID:{PlayerId}  Type 없는 패킷 무시");
+                    return;
+                }
+                type = typeToken.Value<int>();
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[경고] ID:{PlayerId}  해석할 수 없는 패킷 무시 : {ex.GetType().Name}");
+                return;
+            }
 
-                default:
-                    Console.WriteLine($"[경고] 모르는 패킷 타입: {type}");
-                    break;
+            if (type != PacketType.LOGIN && !LoggedIn)
+            {
+                await SendResultAsync(type, false, "먼저 로그인하세요.");
+                return;
+            }
+
+            try
+            {
+                switch (type)
+                {
+                    case PacketType.LOGIN:       await HandleLoginAsync(packet.ToObject<LoginPacket>()); break;
+                    case PacketType.CHAT:        HandleChat(packet.ToObject<ChatPacket>());              break;
+                    case PacketType.CREATE_ROOM: HandleCreateRoom();                                     break;
+                    case PacketType.JOIN_ROOM:   HandleJoinRoom(packet.ToObject<JoinRoomPacket>());      break;
+                    case PacketType.LEAVE_ROOM:  HandleLeaveRoom();                                      break;
+                    case PacketType.RANKING_REQ: await HandleRankingAsync();                             break;
+                    case PacketType.RECORD_REQ:  await HandleRecordAsync();                              break;
+                    default:
+                        Console.WriteLine($"[경고] ID:{PlayerId}  모르는 패킷 타입: {type}");
+                        break;
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[에러] ID:{PlayerId}  패킷 {type} 처리 실패 : {ex.Message}");
+                await SendResultAsync(type, false, "서버에서 처리하지 못했습니다. 잠시 후 다시 시도하세요.");
             }
         }
 
-        /// <summary>로그인 처리</summary>
-        private async Task HandleLoginAsync(string json)
+        private async Task HandleLoginAsync(LoginPacket? login)
         {
-            LoginPacket? login = JsonConvert.DeserializeObject<LoginPacket>(json);
             if (login == null) return;
 
-            Nickname = string.IsNullOrWhiteSpace(login.Nickname)
-                ? $"Player{PlayerId}"
-                : login.Nickname;
+            if (LoggedIn)
+            {
+                await SendResultAsync(PacketType.LOGIN, false, "이미 로그인했습니다.");
+                return;
+            }
 
-            Console.WriteLine($"[로그인] {Nickname} (ID:{PlayerId})");
+            string nick = (login.Nickname ?? "").Trim();
+            if (!NicknameRule.IsMatch(nick))
+            {
+                await SendResultAsync(PacketType.LOGIN, false, "닉네임은 한글·영문·숫자·_ 2~10글자입니다.");
+                return;
+            }
 
-            // 1. 본인에게 환영 메시지
+            string greeting;
+            int dbId = 0;
+
+            if (Db.IsAvailable)
+            {
+                PlayerRecord? player = login.Register
+                    ? await PlayerRepository.RegisterAsync(nick)
+                    : await PlayerRepository.LoginAsync(nick);
+
+                if (player == null)
+                {
+                    await SendResultAsync(PacketType.LOGIN, false, login.Register
+                        ? $"'{nick}' 은(는) 이미 등록된 닉네임입니다."
+                        : $"'{nick}' 은(는) 등록되지 않은 닉네임입니다. 먼저 등록하세요.");
+                    return;
+                }
+
+                if (!GameServer.Instance.TryClaimAccount(player.Id, PlayerId))
+                {
+                    Console.WriteLine($"[로그인] 거부 — {player.Nickname} 은(는) 이미 접속 중");
+                    await SendResultAsync(PacketType.LOGIN, false, $"'{player.Nickname}' 은(는) 지금 접속 중인 닉네임입니다.");
+                    return;
+                }
+
+                dbId = player.Id;
+                nick = player.Nickname;
+
+                greeting = player.GamesPlayed == 0
+                    ? $"{nick}님, {(login.Register ? "등록을 마쳤습니다" : "처음 오셨네요")}! 환영합니다."
+                    : $"{nick}님, 다시 오셨네요! 최고 {player.BestScore}점 · {player.GamesPlayed}판 · 탈출 {player.GamesCleared}번";
+                greeting += await RankTextAsync(nick);
+                greeting += await LastMatchTextAsync(nick);
+            }
+            else
+            {
+                bool ok = login.Register ? GameServer.Instance.RegisterGuest(nick) : GameServer.Instance.GuestExists(nick);
+                if (!ok)
+                {
+                    await SendResultAsync(PacketType.LOGIN, false, login.Register
+                        ? $"'{nick}' 은(는) 이미 등록된 닉네임입니다."
+                        : $"'{nick}' 은(는) 등록되지 않은 닉네임입니다. 먼저 등록하세요.");
+                    return;
+                }
+                greeting = $"{nick}님, 환영합니다. (DB 없이 실행 중 — 결과는 저장되지 않습니다)";
+            }
+
+            if (!GameServer.Instance.TryClaimNickname(nick, PlayerId))
+            {
+                if (dbId != 0) GameServer.Instance.ReleaseAccount(dbId, PlayerId);
+                await SendResultAsync(PacketType.LOGIN, false, $"'{nick}' 은(는) 지금 접속 중인 닉네임입니다.");
+                return;
+            }
+
+            DbPlayerId = dbId;
+            Nickname   = nick;
+            Token      = Random.Shared.Next(100000, int.MaxValue);
+            LoggedIn   = true;
+
+            Console.WriteLine($"[로그인] {Nickname} (접속번호 {PlayerId} · DB id {DbPlayerId})");
+
             await SendAsync(new WelcomePacket
             {
                 PlayerId = PlayerId,
-                Message  = $"{Nickname}님, 배틀아레나에 오신 것을 환영합니다!"
+                Token    = Token,
+                Nickname = Nickname,
+                Message  = greeting,
             });
-
-            // 2. 다른 사람들에게 입장 알림
-            GameServer.Instance.Broadcast(new NoticePacket
-            {
-                Type    = PacketType.PLAYER_IN,
-                Message = $"{Nickname}님이 입장했습니다."
-            }, exceptPlayerId: PlayerId);
         }
 
-        // ═══════════════════════════════════════
-        // 전송
-        // ═══════════════════════════════════════
+        private static async Task<string> RankTextAsync(string nick)
+        {
+            try
+            {
+                if (RedisCache.IsAvailable)
+                {
+                    int? rank = await RankingCache.RankOfAsync(nick);
+                    if (rank != null) return $" · 전체 {rank}위";
+                }
+            }
+            catch { }
+            return "";
+        }
+
+        private static async Task<string> LastMatchTextAsync(string nick)
+        {
+            if (!MongoStore.IsAvailable) return "";
+            try
+            {
+                var logs = await MatchLogRepository.RecentByNicknameAsync(nick, 1);
+                if (logs.Count == 0) return "";
+
+                LogPlayer? me = logs[0].Players.Find(p => p.Nickname == nick);
+                if (me == null) return "";
+
+                string result = logs[0].Cleared ? "탈출 성공" : $"{logs[0].StageReached}스테이지에서 종료";
+                return $" · 지난 판 {result} ({me.Score}점 · 사망 {me.Deaths})";
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        private void HandleChat(ChatPacket? chat)
+        {
+            if (chat == null || string.IsNullOrWhiteSpace(chat.Message)) return;
+
+            string msg = chat.Message.Length > 60 ? chat.Message.Substring(0, 60) : chat.Message;
+            GameServer.Instance.Loop.Post(() => Room?.SendToAll(new ChatEchoPacket { Nickname = Nickname, Message = msg }));
+        }
+
+        private void HandleCreateRoom()
+        {
+            GameServer.Instance.Loop.Post(() =>
+            {
+                if (Room != null)
+                {
+                    _ = SendResultAsync(PacketType.CREATE_ROOM, false, "이미 방에 들어가 있습니다.");
+                    return;
+                }
+                GameServer.Instance.CreateRoom(this);
+            });
+        }
+
+        private void HandleJoinRoom(JoinRoomPacket? join)
+        {
+            string code = (join?.Code ?? "").Trim().ToUpperInvariant();
+
+            GameServer.Instance.Loop.Post(() =>
+            {
+                if (Room != null)
+                {
+                    _ = SendResultAsync(PacketType.JOIN_ROOM, false, "이미 방에 들어가 있습니다.");
+                    return;
+                }
+
+                Room? room = GameServer.Instance.FindRoom(code);
+                if (room == null)
+                {
+                    _ = SendResultAsync(PacketType.JOIN_ROOM, false, $"'{code}' 코드의 방이 없습니다.");
+                    return;
+                }
+
+                string? error = room.Join(this);
+                if (error != null) _ = SendResultAsync(PacketType.JOIN_ROOM, false, error);
+            });
+        }
+
+        private void HandleLeaveRoom()
+        {
+            GameServer.Instance.Loop.Post(() =>
+            {
+                if (Room == null)
+                {
+                    _ = SendResultAsync(PacketType.LEAVE_ROOM, true, "로비로 돌아왔습니다.");
+                    return;
+                }
+                Room.Leave(this, "방을 나감");
+                _ = SendResultAsync(PacketType.LEAVE_ROOM, true, "방에서 나왔습니다.");
+            });
+        }
+
+        private async Task HandleRankingAsync()
+        {
+            var lines = new List<string>();
+            string source;
+
+            if (RedisCache.IsAvailable)
+            {
+                var top = await RankingCache.TopAsync(10);
+                foreach (var e in top)
+                    lines.Add($"{e.Rank,2}위  {TextUtil.PadVisual(e.Nickname, 12)}{e.Score,5}점{(e.Nickname == Nickname ? "  ← 나" : "")}");
+
+                int? myRank = await RankingCache.RankOfAsync(Nickname);
+                lines.Add("");
+                lines.Add(myRank.HasValue ? $"내 순위 : {myRank.Value}위 / {await RankingCache.CountAsync()}명" : "내 순위 : 기록 없음");
+                source = $"(Redis Sorted Set '{RankingCache.KEY}' 에서 조회)";
+            }
+            else if (Db.IsAvailable)
+            {
+                var top = await RankingRepository.TopAsync(10);
+                for (int i = 0; i < top.Count; i++)
+                    lines.Add($"{i + 1,2}위  {TextUtil.PadVisual(top[i].Nickname, 12)}{top[i].BestScore,5}점  ({top[i].GamesPlayed}판){(top[i].Nickname == Nickname ? "  ← 나" : "")}");
+                source = "(Redis 미연결 — MySQL players 테이블에서 조회)";
+            }
+            else
+            {
+                source = "DB 없이 실행 중이라 랭킹이 없습니다.";
+            }
+
+            if (lines.Count == 0) lines.Add("아직 기록이 없습니다. 첫 번째 주인공이 되어 보세요!");
+            lines.Add(source);
+
+            await SendAsync(new ListPacket { Type = PacketType.RANKING, Title = "최고 점수 TOP 10", Lines = lines.ToArray() });
+        }
+
+        private async Task HandleRecordAsync()
+        {
+            var lines = new List<string>();
+
+            if (Db.IsAvailable)
+            {
+                PlayerRecord? me = await PlayerRepository.FindByNicknameAsync(Nickname);
+                if (me != null)
+                    lines.Add($"플레이 {me.GamesPlayed}판 · 탈출 {me.GamesCleared}번 · 최고 {me.BestScore}점 · 누적 코인 {me.TotalCoins}개   (MySQL)");
+            }
+            else
+            {
+                lines.Add("DB 없이 실행 중이라 전적이 없습니다.");
+            }
+
+            lines.Add("");
+            lines.Add("최근 판 5개 (MongoDB match_logs)");
+
+            if (!MongoStore.IsAvailable)
+            {
+                lines.Add("  MongoDB 가 연결되어 있지 않아 판 로그가 없습니다.");
+            }
+            else
+            {
+                var logs = await MatchLogRepository.RecentByNicknameAsync(Nickname, 5);
+                if (logs.Count == 0) lines.Add("  아직 기록이 없습니다.");
+
+                foreach (var log in logs)
+                {
+                    LogPlayer? me = log.Players.Find(p => p.Nickname == Nickname);
+                    if (me == null) continue;
+                    string partner = log.Players.Find(p => p.Nickname != Nickname)?.Nickname ?? "-";
+                    string result = log.Cleared ? "탈출 성공" : $"{log.StageReached}스테이지 종료";
+                    int seconds = (int)(log.EndedAt - log.StartedAt).TotalSeconds;
+                    int deaths = log.Events.FindAll(e => e.Type == "death").Count;
+
+                    lines.Add($"  판번호 {log.MatchId,3}  {log.EndedAt.ToLocalTime():MM-dd HH:mm}  {TextUtil.PadVisual(result, 14)}" +
+                              $"{me.Score,4}점  코인 {me.Coins,2}  파트너 {partner}  ({seconds}초 · 팀 사망 {deaths}번 · 사건 {log.Events.Count}개)");
+                }
+            }
+
+            await SendAsync(new ListPacket { Type = PacketType.RECORD, Title = $"{Nickname} 님의 기록", Lines = lines.ToArray() });
+        }
+
+        public Task SendResultAsync(int request, bool ok, string message)
+        {
+            return SendAsync(new ResultPacket { Request = request, Ok = ok, Message = message });
+        }
+
         public async Task SendAsync(object packet)
         {
             if (!_isConnected) return;
 
             try
             {
-                await PacketHelper.SendAsync(_socket, packet);
+                await PacketHelper.SendAsync(_socket, packet, _sendLock);
             }
             catch
             {
@@ -181,9 +397,6 @@ namespace BattleArenaServer
             }
         }
 
-        // ═══════════════════════════════════════
-        // 연결 종료
-        // ═══════════════════════════════════════
         public void Disconnect()
         {
             if (!_isConnected) return;
@@ -198,15 +411,10 @@ namespace BattleArenaServer
             }
             catch { }
 
-            // 서버에서 제거
+            if (LoggedIn) GameServer.Instance.ReleaseNickname(Nickname, PlayerId);
+            if (DbPlayerId != 0) GameServer.Instance.ReleaseAccount(DbPlayerId, PlayerId);
+            GameServer.Instance.Loop?.Post(() => Room?.Leave(this, "연결 끊김"));
             GameServer.Instance.RemoveSession(PlayerId);
-
-            // 다른 사람들에게 퇴장 알림
-            GameServer.Instance.Broadcast(new NoticePacket
-            {
-                Type    = PacketType.PLAYER_OUT,
-                Message = $"{Nickname}님이 나갔습니다."
-            });
         }
     }
 }
