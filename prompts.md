@@ -59,4 +59,5 @@ Claude (Anthropic)
 
 ## 3. 내가 고친 부분
 
-- (직접 고친 부분이 있으면 여기에 적기)
+git commit -am "prompts.md 수정"
+git push origin main
